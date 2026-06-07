@@ -1,0 +1,39 @@
+llm:
+  provider: ollama
+  model: llama3.1
+  base_url: "http://localhost:11434"
+  timeout: 120
+  mock_mode: false
+
+chunking:
+  max_chunk_size: 2000
+  overlap: 200
+
+database:
+  path: "data/database/papers.db"
+
+logging:
+  level: INFO
+  file: "data/outputs/app.log"
+
+sections:
+  priority:
+    - "Results"
+    - "Discussion"
+    - "Results and Discussion"
+  detect:
+    - "Abstract"
+    - "Introduction"
+    - "Background"
+    - "Materials and Methods"
+    - "Materials & Methods"
+    - "Methods"
+    - "Experimental"
+    - "Results"
+    - "Discussion"
+    - "Results and Discussion"
+    - "Conclusion"
+    - "Conclusions"
+    - "References"
+    - "Supplementary Information"
+    - "Supporting Information"
