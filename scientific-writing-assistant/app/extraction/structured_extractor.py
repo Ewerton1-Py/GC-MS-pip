@@ -1,4 +1,14 @@
-"""Orchestrates structured LLM extraction for paper chunks."""
+"""
+Structured extractor — MVP version (regex-only, no LLM).
+
+Runs domain-specific regex patterns (meteorite_extractor.py) over each chunk
+and saves structured JSON to the extractions table immediately after chunking.
+
+# TODO (next iteration): Replace or extend with LLM-based extraction via
+#   app/llm/local_model_client.py and app/llm/prompts.py once Ollama
+#   integration is added. The DB schema and caller interface are already
+#   designed to accept LLM output in the same json_output field.
+"""
 
 import json
 from datetime import datetime
@@ -6,13 +16,7 @@ from typing import Callable, List, Optional
 
 from app.database.db import Database
 from app.database.models import Extraction
-from app.llm.local_model_client import OllamaClient, OllamaConnectionError
-from app.llm.prompts import (
-    SYSTEM_SCIENTIFIC_EXTRACTION,
-    repair_json_prompt,
-    scientific_chunk_summary_prompt,
-)
-from app.llm.validators import validate_extraction_json
+from app.extraction.meteorite_extractor import extract_domain_specific
 from app.utils.config import get_config
 from app.utils.logger import get_logger
 
@@ -22,18 +26,15 @@ ProgressFn = Callable[[int, int, str], None]
 
 
 class StructuredExtractor:
-    """Runs extraction for all relevant chunks of one or more papers."""
+    """
+    MVP: extracts structured information using regex only.
+    Saves results to the extractions table so the Literature Matrix
+    is populated immediately after PDF import.
+    """
 
-    def __init__(
-        self,
-        db: Database,
-        client: Optional[OllamaClient] = None,
-    ) -> None:
+    def __init__(self, db: Database) -> None:
         self.db = db
-        self.client = client or OllamaClient()
         self.config = get_config()
-
-    # ── Public API ────────────────────────────────────────────────────────
 
     def extract_chunk(
         self,
@@ -41,59 +42,38 @@ class StructuredExtractor:
         chunk_text: str,
         source_trace: dict,
     ) -> Extraction:
-        """
-        Run extraction on one chunk, save to DB, and return the Extraction.
-        """
-        model_name = "mock" if self.client.mock_mode else self.client.model
-        source_info = (
-            f"{source_trace.get('paper_filename', '?')} | "
-            f"{source_trace.get('section', '')} | "
-            f"{source_trace.get('subsection') or ''} | "
-            f"chunk {source_trace.get('chunk_index', '')}"
-        )
-        prompt = scientific_chunk_summary_prompt(chunk_text, source_info)
+        """Run regex extraction on one chunk and persist to DB."""
+        result = extract_domain_specific(chunk_text)
 
-        logger.info(f"Extracting chunk {chunk_db_id}: {source_info[:80]}")
+        # Flatten compounds_by_group into a single list for the matrix column
+        all_compounds: List[str] = []
+        for items in result.compounds_by_group.values():
+            all_compounds.extend(items)
 
-        raw = ""
-        try:
-            raw = self.client.generate(
-                prompt=prompt,
-                system=SYSTEM_SCIENTIFIC_EXTRACTION,
-            )
-        except OllamaConnectionError as exc:
-            logger.error(f"Ollama unreachable: {exc}")
-            return self._save_failed(chunk_db_id, model_name, str(exc))
-        except Exception as exc:
-            logger.error(f"Unexpected LLM error: {exc}")
-            return self._save_failed(chunk_db_id, model_name, str(exc))
-
-        ok, parsed, err = validate_extraction_json(raw)
-
-        if not ok:
-            logger.warning(f"Invalid JSON ({err}). Attempting repair.")
-            try:
-                repaired = self.client.generate(repair_json_prompt(raw))
-                ok, parsed, err = validate_extraction_json(repaired)
-            except Exception as exc:
-                logger.error(f"Repair call failed: {exc}")
-                ok = False
-
-        if ok and parsed is not None:
-            output = json.dumps(parsed, ensure_ascii=False)
-            status = "success"
-        else:
-            logger.error(f"Extraction permanently failed for chunk {chunk_db_id}: {err}")
-            output = json.dumps({"error": err, "raw_response_excerpt": raw[:400]})
-            status = "failed"
+        output = {
+            "analytical_methods": result.analytical_methods,
+            "compounds":          sorted(set(all_compounds)),
+            "compounds_by_group": result.compounds_by_group,
+            "isotope_systems":    result.isotope_systems,
+            "quantitative_values": result.quantitative_values,
+            "meteorites":         result.meteorites,
+            "meteorite_classes":  result.meteorite_classes,
+            # TODO (LLM): add what_was_measured, main_result, authors_interpretation,
+            #   limitations_or_uncertainties, risk_of_overinterpretation, evidence_sentences
+        }
 
         extraction = Extraction(
             chunk_id=chunk_db_id,
-            json_output=output,
-            model_name=model_name,
-            status=status,
+            json_output=json.dumps(output, ensure_ascii=False),
+            model_name="regex",
+            status="success",
         )
         extraction.id = self.db.insert_extraction(extraction)
+        logger.debug(
+            f"Regex extraction saved: chunk {chunk_db_id}, "
+            f"methods={result.analytical_methods}, "
+            f"compounds={len(all_compounds)}"
+        )
         return extraction
 
     def extract_paper(
@@ -104,14 +84,13 @@ class StructuredExtractor:
     ) -> List[Extraction]:
         """
         Extract all (or priority) chunks for a paper.
-
         progress_fn(current, total, message) is called after each chunk.
         """
         priority = [p.lower() for p in self.config.priority_sections]
         chunks = self.db.get_chunks_for_paper(paper_id)
 
         if priority_only:
-            def _chunk_section_name(c) -> str:
+            def _section(c) -> str:
                 try:
                     return json.loads(c.source_trace).get("section", "")
                 except Exception:
@@ -119,7 +98,7 @@ class StructuredExtractor:
 
             target = [
                 c for c in chunks
-                if any(p in _chunk_section_name(c).lower() for p in priority)
+                if any(p in _section(c).lower() for p in priority)
             ]
             if not target:
                 logger.warning("No priority sections found — processing all chunks.")
@@ -132,31 +111,24 @@ class StructuredExtractor:
 
         for i, chunk in enumerate(target):
             if progress_fn:
-                progress_fn(i, total, f"{chunk.section_name} — chunk {chunk.chunk_index}")
-
-            trace = json.loads(chunk.source_trace)
-            extraction = self.extract_chunk(
-                chunk_db_id=chunk.id,
-                chunk_text=chunk.text,
-                source_trace=trace,
-            )
-            results.append(extraction)
+                trace = {}
+                try:
+                    trace = json.loads(chunk.source_trace)
+                except Exception:
+                    pass
+                progress_fn(
+                    i, total,
+                    f"{trace.get('section', '?')} — chunk {chunk.chunk_index}"
+                )
+            trace = {}
+            try:
+                trace = json.loads(chunk.source_trace)
+            except Exception:
+                pass
+            ext = self.extract_chunk(chunk.id, chunk.text, trace)
+            results.append(ext)
 
         if progress_fn:
             progress_fn(total, total, "Done")
 
         return results
-
-    # ── Internals ─────────────────────────────────────────────────────────
-
-    def _save_failed(
-        self, chunk_id: int, model_name: str, error: str
-    ) -> Extraction:
-        extraction = Extraction(
-            chunk_id=chunk_id,
-            json_output=json.dumps({"error": error}),
-            model_name=model_name,
-            status="failed",
-        )
-        extraction.id = self.db.insert_extraction(extraction)
-        return extraction

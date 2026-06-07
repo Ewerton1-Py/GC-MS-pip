@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Generator, List, Optional
+from typing import Dict, Generator, List, Optional
 
 from app.database.models import Chunk, Draft, Extraction, Paper, Section
 from app.utils.logger import get_logger
@@ -40,7 +40,7 @@ class Database:
         from app.database.migrations import run_migrations
         run_migrations(self)
 
-    # ── Papers ──────────────────────────────────────────────────────────
+    # ── Papers ────────────────────────────────────────────────────────────
 
     def insert_paper(self, paper: Paper) -> int:
         with self.connection() as conn:
@@ -81,7 +81,7 @@ class Database:
             imported_at=datetime.fromisoformat(row["imported_at"]),
         )
 
-    # ── Sections ─────────────────────────────────────────────────────────
+    # ── Sections ──────────────────────────────────────────────────────────
 
     def insert_section(self, section: Section) -> int:
         with self.connection() as conn:
@@ -115,7 +115,7 @@ class Database:
             text=row["text"],
         )
 
-    # ── Chunks ───────────────────────────────────────────────────────────
+    # ── Chunks ────────────────────────────────────────────────────────────
 
     def insert_chunk(self, chunk: Chunk) -> int:
         with self.connection() as conn:
@@ -158,7 +158,7 @@ class Database:
             source_trace=row["source_trace"],
         )
 
-    # ── Extractions ──────────────────────────────────────────────────────
+    # ── Extractions ───────────────────────────────────────────────────────
 
     def insert_extraction(self, extraction: Extraction) -> int:
         with self.connection() as conn:
@@ -226,30 +226,63 @@ class Database:
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
-    # ── Drafts ───────────────────────────────────────────────────────────
+    # ── Matrix helper ─────────────────────────────────────────────────────
 
-    def insert_draft(self, draft: Draft) -> int:
-        with self.connection() as conn:
-            cur = conn.execute(
-                "INSERT INTO drafts (title, selected_extraction_ids, draft_text, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (draft.title, draft.selected_extraction_ids, draft.draft_text,
-                 draft.created_at.isoformat()),
-            )
-            return cur.lastrowid
-
-    def get_all_drafts(self) -> List[Draft]:
+    def get_all_matrix_rows(self) -> List[Dict]:
+        """
+        Return flattened rows suitable for the Literature Matrix table and CSV export.
+        Each row combines chunk source trace with its regex extraction results.
+        """
         with self.connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM drafts ORDER BY created_at DESC"
+                """
+                SELECT
+                    p.filename  AS paper_filename,
+                    c.source_trace,
+                    c.text      AS chunk_text,
+                    c.chunk_index,
+                    e.json_output,
+                    e.status,
+                    e.model_name,
+                    e.id        AS extraction_id
+                FROM extractions e
+                JOIN chunks  c ON e.chunk_id  = c.id
+                JOIN papers  p ON c.paper_id  = p.id
+                WHERE e.status = 'success'
+                ORDER BY p.filename, c.chunk_index
+                """
             ).fetchall()
-        return [self._row_to_draft(r) for r in rows]
 
-    def _row_to_draft(self, row: sqlite3.Row) -> Draft:
-        return Draft(
-            id=row["id"],
-            title=row["title"],
-            selected_extraction_ids=row["selected_extraction_ids"],
-            draft_text=row["draft_text"],
-            created_at=datetime.fromisoformat(row["created_at"]),
-        )
+        result = []
+        for row in rows:
+            try:
+                trace = json.loads(row["source_trace"])
+            except Exception:
+                trace = {}
+            try:
+                ext = json.loads(row["json_output"])
+            except Exception:
+                ext = {}
+
+            excerpt = row["chunk_text"][:120].replace("\n", " ")
+            if len(row["chunk_text"]) > 120:
+                excerpt += "…"
+
+            result.append({
+                "extraction_id": row["extraction_id"],
+                "paper":         row["paper_filename"],
+                "section":       trace.get("section", ""),
+                "subsection":    trace.get("subsection") or "",
+                "chunk_index":   row["chunk_index"],
+                "excerpt":       excerpt,
+                "methods":       ext.get("analytical_methods", []),
+                "compounds":     ext.get("compounds", []),
+                "isotopes":      ext.get("isotope_systems", []),
+                "values":        ext.get("quantitative_values", []),
+                "meteorites":    ext.get("meteorites", []),
+                "model_name":    row["model_name"],
+            })
+        return result
+
+    # ── TODO: Draft table methods ─────────────────────────────────────────
+    # TODO: Add insert_draft / get_all_drafts when Draft Builder is implemented.

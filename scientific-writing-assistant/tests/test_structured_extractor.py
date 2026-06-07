@@ -1,8 +1,9 @@
-"""Tests for structured_extractor.py (uses mock mode)."""
+"""
+Tests for structured_extractor.py (MVP: regex-only, no LLM required).
+"""
 
 import json
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -11,127 +12,172 @@ import pytest
 from app.database.db import Database
 from app.database.models import Chunk, Paper, Section
 from app.extraction.structured_extractor import StructuredExtractor
-from app.llm.local_model_client import OllamaClient
-from app.utils.config import get_config, reset_config
 
 
 @pytest.fixture
-def tmp_db(tmp_path):
-    db_path = str(tmp_path / "test.db")
-    return Database(db_path)
+def db(tmp_path):
+    return Database(str(tmp_path / "test.db"))
 
 
-@pytest.fixture
-def mock_client():
-    return OllamaClient(mock_mode=True)
-
-
-def _insert_test_data(db: Database):
-    paper = Paper(
+def _seed(db: Database):
+    """Insert one paper → section → chunk and return their IDs."""
+    paper_id = db.insert_paper(Paper(
         filename="test.pdf", path="/tmp/test.pdf",
-        raw_text="Full text", page_count=5, title="Test Paper"
-    )
-    paper_id = db.insert_paper(paper)
-
-    section = Section(
+        raw_text="GC-MS detected formaldehyde at 12 ppb in Murchison.",
+        page_count=5, title="Test Paper",
+    ))
+    section_id = db.insert_section(Section(
         paper_id=paper_id, section_name="Results",
-        start_char=0, end_char=100, text="GC-MS detected formaldehyde."
-    )
-    section_id = db.insert_section(section)
-
-    chunk = Chunk(
+        start_char=0, end_char=100,
+        text="GC-MS detected formaldehyde at 12 ppb.",
+    ))
+    chunk_id = db.insert_chunk(Chunk(
         paper_id=paper_id, section_id=section_id,
-        chunk_index=0, text="GC-MS detected formaldehyde at 12 ppb.",
+        chunk_index=0,
+        text="GC-MS detected formaldehyde at 12 ppb in Murchison.",
         source_trace=json.dumps({
-            "paper_filename": "test.pdf",
-            "section": "Results",
-            "subsection": None,
-            "chunk_index": 0,
+            "paper_filename": "test.pdf", "section": "Results",
+            "subsection": None, "chunk_index": 0,
             "excerpt": "GC-MS detected formaldehyde",
         }),
-    )
-    chunk_id = db.insert_chunk(chunk)
+    ))
     return paper_id, section_id, chunk_id
 
 
-def test_extract_chunk_success(tmp_db, mock_client):
-    paper_id, _, chunk_id = _insert_test_data(tmp_db)
-    extractor = StructuredExtractor(tmp_db, mock_client)
-    extraction = extractor.extract_chunk(
+# ── extract_chunk ─────────────────────────────────────────────────────────────
+
+def test_extract_chunk_returns_success(db):
+    _, _, chunk_id = _seed(db)
+    ext = StructuredExtractor(db).extract_chunk(
+        chunk_db_id=chunk_id,
+        chunk_text="GC-MS detected formaldehyde at 12 ppb in Murchison.",
+        source_trace={"section": "Results", "chunk_index": 0},
+    )
+    assert ext.status == "success"
+    assert ext.id is not None
+
+
+def test_extract_chunk_persisted(db):
+    _, _, chunk_id = _seed(db)
+    StructuredExtractor(db).extract_chunk(
         chunk_db_id=chunk_id,
         chunk_text="GC-MS detected formaldehyde at 12 ppb.",
-        source_trace={"paper_filename": "test.pdf", "section": "Results",
-                      "subsection": None, "chunk_index": 0},
+        source_trace={},
     )
-    assert extraction.status == "success"
-    assert extraction.id is not None
-    data = json.loads(extraction.json_output)
-    assert "main_result" in data
-    assert "analytical_method" in data
+    saved = db.get_extraction_for_chunk(chunk_id)
+    assert saved is not None
+    assert saved.status == "success"
+    assert saved.model_name == "regex"
 
 
-def test_extract_paper_priority_only(tmp_db, mock_client):
-    paper_id, section_id, chunk_id = _insert_test_data(tmp_db)
-    # Add a non-priority chunk
-    intro_section = Section(
+def test_extract_chunk_json_has_expected_keys(db):
+    _, _, chunk_id = _seed(db)
+    ext = StructuredExtractor(db).extract_chunk(
+        chunk_db_id=chunk_id,
+        chunk_text="GC-MS detected formaldehyde at 12 ppb.",
+        source_trace={},
+    )
+    data = json.loads(ext.json_output)
+    for key in ("analytical_methods", "compounds", "isotope_systems",
+                "quantitative_values", "meteorites"):
+        assert key in data, f"Missing key: {key}"
+
+
+def test_extract_chunk_detects_gcms(db):
+    _, _, chunk_id = _seed(db)
+    ext = StructuredExtractor(db).extract_chunk(
+        chunk_db_id=chunk_id,
+        chunk_text="Carbonyl compounds were analysed by GC-MS.",
+        source_trace={},
+    )
+    data = json.loads(ext.json_output)
+    assert "GC-MS" in data.get("analytical_methods", [])
+
+
+def test_extract_chunk_detects_meteorite(db):
+    _, _, chunk_id = _seed(db)
+    ext = StructuredExtractor(db).extract_chunk(
+        chunk_db_id=chunk_id,
+        chunk_text="The Murchison meteorite was extracted with solvent extraction.",
+        source_trace={},
+    )
+    data = json.loads(ext.json_output)
+    assert "Murchison" in data.get("meteorites", [])
+
+
+def test_extract_chunk_detects_isotopes(db):
+    _, _, chunk_id = _seed(db)
+    ext = StructuredExtractor(db).extract_chunk(
+        chunk_db_id=chunk_id,
+        chunk_text="δ13C values were measured by GC-C-IRMS and reported vs. VPDB.",
+        source_trace={},
+    )
+    data = json.loads(ext.json_output)
+    assert any("13C" in iso or "δ13C" in iso for iso in data.get("isotope_systems", []))
+
+
+# ── extract_paper ─────────────────────────────────────────────────────────────
+
+def test_extract_paper_processes_priority_only(db):
+    paper_id, _, chunk_id = _seed(db)
+
+    # Add a non-priority section + chunk
+    intro_id = db.insert_section(Section(
         paper_id=paper_id, section_name="Introduction",
-        start_char=100, end_char=200, text="Some intro"
-    )
-    intro_id = tmp_db.insert_section(intro_section)
-    intro_chunk = Chunk(
+        start_char=200, end_char=300, text="Background context.",
+    ))
+    db.insert_chunk(Chunk(
         paper_id=paper_id, section_id=intro_id,
-        chunk_index=0, text="Introduction text.",
-        source_trace=json.dumps({"paper_filename": "test.pdf",
-                                  "section": "Introduction", "subsection": None,
-                                  "chunk_index": 0, "excerpt": "intro"}),
-    )
-    tmp_db.insert_chunk(intro_chunk)
+        chunk_index=0, text="Background context.",
+        source_trace=json.dumps({
+            "paper_filename": "test.pdf", "section": "Introduction",
+            "subsection": None, "chunk_index": 0, "excerpt": "Background",
+        }),
+    ))
 
-    extractor = StructuredExtractor(tmp_db, mock_client)
-    results = extractor.extract_paper(paper_id, priority_only=True)
-    # Only Results chunk should be processed (Introduction not in priority)
+    results = StructuredExtractor(db).extract_paper(paper_id, priority_only=True)
+    # Only the Results chunk is priority
+    assert len(results) == 1
+    assert results[0].status == "success"
+
+
+def test_extract_paper_falls_back_to_all_when_no_priority(db):
+    paper_id = db.insert_paper(Paper(
+        filename="intro_only.pdf", path="/tmp/x.pdf",
+        raw_text="Intro text", page_count=1,
+    ))
+    intro_id = db.insert_section(Section(
+        paper_id=paper_id, section_name="Introduction",
+        start_char=0, end_char=50, text="Just an intro.",
+    ))
+    db.insert_chunk(Chunk(
+        paper_id=paper_id, section_id=intro_id,
+        chunk_index=0, text="Just an intro.",
+        source_trace=json.dumps({
+            "paper_filename": "intro_only.pdf", "section": "Introduction",
+            "subsection": None, "chunk_index": 0, "excerpt": "intro",
+        }),
+    ))
+
+    results = StructuredExtractor(db).extract_paper(paper_id, priority_only=True)
+    # Falls back to all chunks because no priority section found
     assert len(results) == 1
 
 
-def test_extraction_saved_to_db(tmp_db, mock_client):
-    paper_id, _, chunk_id = _insert_test_data(tmp_db)
-    extractor = StructuredExtractor(tmp_db, mock_client)
-    extractor.extract_chunk(
+# ── matrix rows ───────────────────────────────────────────────────────────────
+
+def test_matrix_rows_populated_after_extraction(db):
+    paper_id, _, chunk_id = _seed(db)
+    StructuredExtractor(db).extract_chunk(
         chunk_db_id=chunk_id,
-        chunk_text="Test text",
-        source_trace={"paper_filename": "test.pdf", "section": "Results",
-                      "subsection": None, "chunk_index": 0},
+        chunk_text="GC-MS detected formaldehyde in Murchison at 12 ppb.",
+        source_trace={
+            "paper_filename": "test.pdf", "section": "Results",
+            "subsection": None, "chunk_index": 0,
+        },
     )
-    ext = tmp_db.get_extraction_for_chunk(chunk_id)
-    assert ext is not None
-    assert ext.status == "success"
-
-
-def test_validator_requires_keys():
-    from app.llm.validators import validate_extraction_json
-    ok, parsed, err = validate_extraction_json('{"key": "value"}')
-    assert not ok
-    assert "Missing keys" in err
-
-
-def test_validator_accepts_valid_json():
-    from app.llm.validators import validate_extraction_json
-    valid = {
-        "what_was_measured": "formaldehyde",
-        "sample_or_material": "Murchison",
-        "analytical_method": "GC-MS",
-        "main_result": "12 ppb",
-        "authors_interpretation": "abiotic",
-        "limitations_or_uncertainties": "none",
-        "useful_for_my_manuscript": "yes",
-        "risk_of_overinterpretation": "low",
-        "important_terms": [],
-        "compounds": [],
-        "meteorites_or_samples": [],
-        "isotope_systems": [],
-        "quantitative_values": [],
-        "evidence_sentences": [],
-    }
-    ok, parsed, err = validate_extraction_json(json.dumps(valid))
-    assert ok
-    assert parsed is not None
+    rows = db.get_all_matrix_rows()
+    assert len(rows) == 1
+    assert rows[0]["paper"] == "test.pdf"
+    assert rows[0]["section"] == "Results"
+    assert isinstance(rows[0]["methods"], list)

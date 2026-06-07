@@ -130,14 +130,4 @@ def test_update_extraction_edited(db):
 
 
 # ── Draft CRUD ────────────────────────────────────────────────────────────────
-
-def test_insert_and_get_draft(db):
-    draft = Draft(
-        title="My Draft",
-        selected_extraction_ids=json.dumps([1, 2, 3]),
-        draft_text="This suggests that...",
-    )
-    db.insert_draft(draft)
-    drafts = db.get_all_drafts()
-    assert len(drafts) == 1
-    assert drafts[0].title == "My Draft"
+# TODO: Add insert_draft / get_all_drafts tests when Draft Builder is implemented.

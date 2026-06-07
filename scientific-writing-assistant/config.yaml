@@ -1,13 +1,7 @@
-llm:
-  provider: ollama
-  model: llama3.1
-  base_url: "http://localhost:11434"
-  timeout: 120
-  mock_mode: false
+# ── MVP configuration ────────────────────────────────────────────────────────
 
 chunking:
-  max_chunk_size: 2000
-  overlap: 200
+  max_chunk_size: 2000   # max characters per chunk sent to extractor
 
 database:
   path: "data/database/papers.db"
@@ -17,10 +11,12 @@ logging:
   file: "data/outputs/app.log"
 
 sections:
+  # Sections that will be chunked and extracted automatically on import
   priority:
     - "Results"
     - "Discussion"
     - "Results and Discussion"
+  # All section names the detector recognises
   detect:
     - "Abstract"
     - "Introduction"
@@ -37,3 +33,13 @@ sections:
     - "References"
     - "Supplementary Information"
     - "Supporting Information"
+
+# ── TODO: LLM settings (not used in MVP) ─────────────────────────────────────
+# Uncomment and configure when Ollama integration is implemented.
+#
+# llm:
+#   provider: ollama
+#   model: llama3.1          # any model pulled via: ollama pull <name>
+#   base_url: "http://localhost:11434"
+#   timeout: 120
+#   mock_mode: false         # set true to test without a running Ollama instance

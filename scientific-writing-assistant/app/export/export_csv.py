@@ -1,4 +1,4 @@
-"""CSV export for the literature matrix."""
+"""CSV export for the Literature Matrix."""
 
 import csv
 from pathlib import Path
@@ -8,50 +8,44 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-_FIELDNAMES = [
-    "extraction_id",
+# Columns written to CSV (matches the flat dicts from db.get_all_matrix_rows)
+_FIELDS = [
     "paper",
     "section",
     "subsection",
     "chunk_index",
-    "sample_or_material",
-    "analytical_method",
+    "excerpt",
+    "methods",
     "compounds",
-    "isotope_systems",
-    "main_result",
-    "authors_interpretation",
-    "limitations_or_uncertainties",
-    "risk_of_overinterpretation",
-    "quantitative_values",
-    "evidence_sentences",
+    "isotopes",
+    "values",
+    "meteorites",
     "model_name",
-    "status",
+    # TODO (LLM): add main_result, authors_interpretation,
+    #   limitations_or_uncertainties, risk_of_overinterpretation,
+    #   evidence_sentences once LLM extraction is implemented.
 ]
 
 
 def export_matrix_csv(rows: List[Dict], output_path: str) -> str:
     """
-    Write the literature matrix to a CSV file.
-
-    Each row dict should contain the flattened extraction fields plus
-    paper/section/chunk metadata.
+    Write literature matrix rows to a CSV file.
+    List-valued fields are joined with '; '.
     Returns the output path.
     """
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
     with open(output_path, "w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(
-            fh, fieldnames=_FIELDNAMES, extrasaction="ignore"
-        )
+        writer = csv.DictWriter(fh, fieldnames=_FIELDS, extrasaction="ignore")
         writer.writeheader()
         for row in rows:
-            flat = dict(row)
-            for key in ("compounds", "isotope_systems", "quantitative_values",
-                        "evidence_sentences", "important_terms",
-                        "meteorites_or_samples"):
-                val = flat.get(key, [])
+            flat = {}
+            for field in _FIELDS:
+                val = row.get(field, "")
                 if isinstance(val, list):
-                    flat[key] = "; ".join(str(v) for v in val)
+                    flat[field] = "; ".join(str(v) for v in val) if val else ""
+                else:
+                    flat[field] = str(val) if val is not None else ""
             writer.writerow(flat)
 
     logger.info(f"Exported {len(rows)} rows → {output_path}")
