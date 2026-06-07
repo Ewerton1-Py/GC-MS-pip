@@ -1,23 +1,25 @@
-# ── MVP configuration ────────────────────────────────────────────────────────
+# ── Scientific Writing Assistant — configuration ─────────────────────────────
 
+# ── Local LLM (Ollama) ────────────────────────────────────────────────────────
+llm:
+  ollama_url:      "http://localhost:11434"
+  model_name:      "llama3.1"     # any model pulled with: ollama pull <name>
+  max_chunk_chars: 2000           # text is truncated to this length before sending
+  temperature:     0.1            # low temperature keeps extraction factual
+  timeout:         120            # HTTP timeout in seconds
+  mock_mode:       false          # set true to test without a running Ollama
+
+# ── Section chunking ──────────────────────────────────────────────────────────
 chunking:
-  max_chunk_size: 2000   # max characters per chunk sent to extractor
+  max_chunk_size: 2000            # max chars per chunk (used during PDF import)
 
-database:
-  path: "data/database/papers.db"
-
-logging:
-  level: INFO
-  file: "data/outputs/app.log"
-
+# ── Sections ──────────────────────────────────────────────────────────────────
 sections:
-  # Sections that will be chunked and extracted automatically on import
-  priority:
+  priority:                       # sections that are chunked + extracted
     - "Results"
     - "Discussion"
     - "Results and Discussion"
-  # All section names the detector recognises
-  detect:
+  detect:                         # all section names the detector recognises
     - "Abstract"
     - "Introduction"
     - "Background"
@@ -34,12 +36,11 @@ sections:
     - "Supplementary Information"
     - "Supporting Information"
 
-# ── TODO: LLM settings (not used in MVP) ─────────────────────────────────────
-# Uncomment and configure when Ollama integration is implemented.
-#
-# llm:
-#   provider: ollama
-#   model: llama3.1          # any model pulled via: ollama pull <name>
-#   base_url: "http://localhost:11434"
-#   timeout: 120
-#   mock_mode: false         # set true to test without a running Ollama instance
+# ── Database ──────────────────────────────────────────────────────────────────
+database:
+  path: "data/database/papers.db"
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+logging:
+  level: INFO
+  file:  "data/outputs/app.log"

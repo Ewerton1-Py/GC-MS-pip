@@ -230,31 +230,48 @@ class Database:
 
     def get_all_matrix_rows(self) -> List[Dict]:
         """
-        Return flattened rows suitable for the Literature Matrix table and CSV export.
-        Each row combines chunk source trace with its regex extraction results.
+        Return flattened rows for the Literature Matrix table and CSV export.
+
+        Per chunk the best available extraction is used:
+          1. Most recent LLM extraction (model_name != 'regex')
+          2. Fallback: regex extraction
+
+        LLM-specific fields are empty strings / empty lists for regex-only rows.
         """
         with self.connection() as conn:
             rows = conn.execute(
                 """
                 SELECT
                     p.filename  AS paper_filename,
+                    c.id        AS chunk_id,
                     c.source_trace,
                     c.text      AS chunk_text,
                     c.chunk_index,
                     e.json_output,
-                    e.status,
                     e.model_name,
-                    e.id        AS extraction_id
+                    e.id        AS extraction_id,
+                    (e.model_name != 'regex') AS is_llm_int
                 FROM extractions e
                 JOIN chunks  c ON e.chunk_id  = c.id
                 JOIN papers  p ON c.paper_id  = p.id
                 WHERE e.status = 'success'
-                ORDER BY p.filename, c.chunk_index
+                ORDER BY
+                    p.filename,
+                    c.chunk_index,
+                    (e.model_name != 'regex') DESC,
+                    e.id DESC
                 """
             ).fetchall()
 
+        seen: set = set()
         result = []
+
         for row in rows:
+            chunk_id = row["chunk_id"]
+            if chunk_id in seen:
+                continue
+            seen.add(chunk_id)
+
             try:
                 trace = json.loads(row["source_trace"])
             except Exception:
@@ -264,24 +281,53 @@ class Database:
             except Exception:
                 ext = {}
 
+            is_llm     = bool(row["is_llm_int"])
+            model_name = row["model_name"]
+
             excerpt = row["chunk_text"][:120].replace("\n", " ")
             if len(row["chunk_text"]) > 120:
                 excerpt += "…"
 
+            if is_llm:
+                analytical_method = ext.get("analytical_method", "")
+                compounds         = ext.get("compounds", [])
+                isotopes          = ext.get("isotope_systems", [])
+                values            = ext.get("quantitative_values", [])
+                meteorites        = ext.get("meteorites_or_samples", [])
+            else:
+                methods_list      = ext.get("analytical_methods", [])
+                analytical_method = "; ".join(methods_list) if methods_list else ""
+                compounds  = ext.get("compounds", [])
+                isotopes   = ext.get("isotope_systems", [])
+                values     = ext.get("quantitative_values", [])
+                meteorites = ext.get("meteorites", [])
+
             result.append({
-                "extraction_id": row["extraction_id"],
-                "paper":         row["paper_filename"],
-                "section":       trace.get("section", ""),
-                "subsection":    trace.get("subsection") or "",
-                "chunk_index":   row["chunk_index"],
-                "excerpt":       excerpt,
-                "methods":       ext.get("analytical_methods", []),
-                "compounds":     ext.get("compounds", []),
-                "isotopes":      ext.get("isotope_systems", []),
-                "values":        ext.get("quantitative_values", []),
-                "meteorites":    ext.get("meteorites", []),
-                "model_name":    row["model_name"],
+                "extraction_id":               row["extraction_id"],
+                "paper":                       row["paper_filename"],
+                "section":                     trace.get("section", ""),
+                "subsection":                  trace.get("subsection") or "",
+                "chunk_index":                 row["chunk_index"],
+                "excerpt":                     excerpt,
+                "is_llm":                      is_llm,
+                "model_name":                  model_name,
+                "source":                      f"LLM ({model_name})" if is_llm else "regex",
+                # LLM-specific fields (empty for regex-only rows)
+                "what_was_measured":           ext.get("what_was_measured", "") if is_llm else "",
+                "sample_or_material":          ext.get("sample_or_material", "") if is_llm else "",
+                "analytical_method":           analytical_method,
+                "main_result":                 ext.get("main_result", "") if is_llm else "",
+                "authors_interpretation":      ext.get("authors_interpretation", "") if is_llm else "",
+                "limitations_or_uncertainties": ext.get("limitations_or_uncertainties", "") if is_llm else "",
+                "risk_of_overinterpretation":  ext.get("risk_of_overinterpretation", "") if is_llm else "",
+                "evidence_sentences":          ext.get("evidence_sentences", []) if is_llm else [],
+                # Shared fields (populated from whichever extraction is active)
+                "compounds":       compounds,
+                "isotope_systems": isotopes,
+                "quantitative_values": values,
+                "meteorites":      meteorites,
             })
+
         return result
 
     # ── TODO: Draft table methods ─────────────────────────────────────────

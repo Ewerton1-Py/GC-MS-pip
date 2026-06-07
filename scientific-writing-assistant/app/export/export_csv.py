@@ -14,16 +14,20 @@ _FIELDS = [
     "section",
     "subsection",
     "chunk_index",
+    "source",
     "excerpt",
-    "methods",
+    "what_was_measured",
+    "sample_or_material",
+    "analytical_method",
+    "main_result",
+    "authors_interpretation",
+    "limitations_or_uncertainties",
+    "risk_of_overinterpretation",
     "compounds",
-    "isotopes",
-    "values",
+    "isotope_systems",
+    "quantitative_values",
     "meteorites",
-    "model_name",
-    # TODO (LLM): add main_result, authors_interpretation,
-    #   limitations_or_uncertainties, risk_of_overinterpretation,
-    #   evidence_sentences once LLM extraction is implemented.
+    "evidence_sentences",
 ]
 
 

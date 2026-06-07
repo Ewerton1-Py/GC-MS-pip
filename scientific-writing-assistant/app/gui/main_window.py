@@ -1,11 +1,10 @@
 """
-Main application window — MVP with three tabs:
+Main application window — three tabs:
   Tab 1  Import PDFs
   Tab 2  Detected Sections
-  Tab 3  Literature Matrix
+  Tab 3  Literature Matrix  (regex + optional Ollama LLM extraction)
 
-# TODO (next iteration): Add tabs for LLM-based extraction, paper comparison,
-#   draft builder, and Markdown / DOCX export once Ollama integration is ready.
+# TODO: Add tabs for paper comparison, draft builder, Markdown/DOCX export.
 """
 
 import json
@@ -16,7 +15,7 @@ from typing import Dict, List, Optional
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QAction, QColor, QBrush, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QFileDialog,
+    QAbstractItemView, QApplication, QComboBox, QFileDialog,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QProgressBar, QPushButton, QSplitter, QStatusBar,
@@ -147,6 +146,67 @@ class IngestWorker(QThread):
                 self.error.emit(f"{filename}: {exc}")
 
         self.finished.emit()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LLM extraction worker
+# ─────────────────────────────────────────────────────────────────────────────
+
+class LLMExtractionWorker(QThread):
+    """
+    Runs LLM extraction for one paper (or all papers) in a background thread.
+    Calls LLMExtractor.extract_paper() which sends each priority chunk to Ollama,
+    validates the JSON response, and saves results to the extractions table.
+    """
+
+    progress = Signal(int, int, str)   # (current, total, message)
+    finished = Signal(int, int)        # (n_success, n_failed)
+    error    = Signal(str)
+
+    def __init__(
+        self,
+        paper_id: Optional[int],   # None = all papers
+        db: Database,
+        client,                    # OllamaClient
+    ) -> None:
+        super().__init__()
+        self._paper_id = paper_id
+        self._db       = db
+        self._client   = client
+
+    def run(self) -> None:
+        from app.extraction.structured_extractor import LLMExtractor
+
+        extractor = LLMExtractor(self._db, self._client)
+
+        papers = (
+            [self._db.get_paper(self._paper_id)]
+            if self._paper_id is not None
+            else self._db.get_all_papers()
+        )
+
+        n_success = 0
+        n_failed  = 0
+
+        for paper in papers:
+            if paper is None:
+                continue
+            try:
+                exts = extractor.extract_paper(
+                    paper_id=paper.id,
+                    priority_only=True,
+                    progress_fn=lambda i, t, m: self.progress.emit(i, t, m),
+                )
+                for ext in exts:
+                    if ext.status == "success":
+                        n_success += 1
+                    else:
+                        n_failed += 1
+            except Exception as exc:
+                logger.exception(f"LLM extraction error for paper {paper.id}")
+                self.error.emit(str(exc))
+
+        self.finished.emit(n_success, n_failed)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -432,41 +492,52 @@ class SectionsTab(QWidget):
 
 class MatrixTab(QWidget):
     """
-    Displays extracted chunk data in a searchable table.
-    Populated automatically from the extractions table after import.
-    Supports keyword filtering and CSV export.
+    Displays extracted chunk data in a searchable, filterable table.
+    Supports both regex-only rows (white) and LLM-enriched rows (light blue).
 
-    Columns: Paper | Section | Sub-section | Chunk | Excerpt |
-             Methods | Compounds | Isotopes | Quantitative Values
+    The LLM Extraction panel lets the user pick a paper (or all papers),
+    trigger Ollama extraction, and monitor progress.  After extraction the
+    table refreshes automatically and shows the richer LLM fields.
 
-    # TODO (LLM): Add columns for Main Result, Authors' Interpretation,
-    #   Limitations, Overinterpretation Risk, Evidence Sentences once
-    #   LLM-based extraction is implemented.
+    Columns: Paper | Section | Sub-section | Chunk | Source | Excerpt |
+             What Measured | Sample | Method | Main Result | Interpretation |
+             Limitations | OI Risk | Compounds | Isotopes | Values | Evidence
     """
 
     _COLUMNS = [
-        ("Paper",        "paper"),
-        ("Section",      "section"),
-        ("Sub-section",  "subsection"),
-        ("Chunk",        "chunk_index"),
-        ("Excerpt",      "excerpt"),
-        ("Methods",      "methods"),
-        ("Compounds",    "compounds"),
-        ("Isotopes",     "isotopes"),
-        ("Values",       "values"),
+        ("Paper",          "paper"),
+        ("Section",        "section"),
+        ("Sub-section",    "subsection"),
+        ("Chunk",          "chunk_index"),
+        ("Source",         "source"),
+        ("Excerpt",        "excerpt"),
+        ("What Measured",  "what_was_measured"),
+        ("Sample",         "sample_or_material"),
+        ("Method",         "analytical_method"),
+        ("Main Result",    "main_result"),
+        ("Interpretation", "authors_interpretation"),
+        ("Limitations",    "limitations_or_uncertainties"),
+        ("OI Risk",        "risk_of_overinterpretation"),
+        ("Compounds",      "compounds"),
+        ("Isotopes",       "isotope_systems"),
+        ("Values",         "quantitative_values"),
+        ("Evidence",       "evidence_sentences"),
     ]
+
+    _LLM_BG = QColor("#ddeeff")   # light blue for LLM-enriched rows
 
     def __init__(self, db: Database, parent=None) -> None:
         super().__init__(parent)
-        self._db = db
-        self._all_rows: List[Dict] = []
+        self._db          = db
+        self._all_rows:   List[Dict] = []
+        self._llm_worker: Optional[LLMExtractionWorker] = None
         self._build_ui()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setSpacing(6)
 
-        # ── Toolbar ──────────────────────────────────────────────────────
+        # ── Top toolbar ───────────────────────────────────────────────────
         bar = QHBoxLayout()
 
         btn_refresh = QPushButton("Refresh")
@@ -491,39 +562,99 @@ class MatrixTab(QWidget):
         bar.addWidget(self._lbl_count)
         layout.addLayout(bar)
 
+        # ── LLM Extraction panel ──────────────────────────────────────────
+        llm_bar = QHBoxLayout()
+        llm_bar.addWidget(QLabel("LLM Extraction:"))
+
+        self._paper_combo = QComboBox()
+        self._paper_combo.setMinimumWidth(220)
+        self._paper_combo.setToolTip("Select a paper or run on all imported papers")
+        llm_bar.addWidget(self._paper_combo)
+
+        self._btn_llm = QPushButton("Run LLM Extraction")
+        self._btn_llm.setToolTip(
+            "Send priority-section chunks to Ollama and save structured results"
+        )
+        self._btn_llm.clicked.connect(self._run_llm)
+        llm_bar.addWidget(self._btn_llm)
+
+        self._lbl_ollama = QLabel("● Ollama: —")
+        self._lbl_ollama.setStyleSheet("color: #888888;")
+        llm_bar.addWidget(self._lbl_ollama)
+
+        llm_bar.addStretch()
+        layout.addLayout(llm_bar)
+
+        self._llm_progress = QProgressBar()
+        self._llm_progress.setFixedHeight(6)
+        self._llm_progress.setVisible(False)
+        layout.addWidget(self._llm_progress)
+
+        self._lbl_llm_status = QLabel("")
+        self._lbl_llm_status.setStyleSheet("font-size: 11px; color: #444;")
+        self._lbl_llm_status.setVisible(False)
+        layout.addWidget(self._lbl_llm_status)
+
         # ── Table ─────────────────────────────────────────────────────────
         self._table = QTableWidget(0, len(self._COLUMNS))
         self._table.setHorizontalHeaderLabels([c[0] for c in self._COLUMNS])
         hh = self._table.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)  # Paper
-        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)  # Section
-        hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)  # Sub-section
-        hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)  # Chunk
-        hh.setSectionResizeMode(4, QHeaderView.Stretch)           # Excerpt
-        hh.setSectionResizeMode(5, QHeaderView.ResizeToContents)  # Methods
-        hh.setSectionResizeMode(6, QHeaderView.ResizeToContents)  # Compounds
-        hh.setSectionResizeMode(7, QHeaderView.ResizeToContents)  # Isotopes
-        hh.setSectionResizeMode(8, QHeaderView.ResizeToContents)  # Values
+
+        # Compact identity columns
+        for col in (0, 1, 2, 3, 4):        # Paper–Source
+            hh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        # Stretched text columns
+        hh.setSectionResizeMode(5, QHeaderView.Stretch)   # Excerpt
+        # User-resizable LLM columns with sensible defaults
+        for col in range(6, len(self._COLUMNS)):
+            hh.setSectionResizeMode(col, QHeaderView.Interactive)
+            self._table.setColumnWidth(col, 160)
+
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self._table.setAlternatingRowColors(True)
+        self._table.setAlternatingRowColors(False)   # manual row colours below
         self._table.setWordWrap(False)
         layout.addWidget(self._table)
 
-        # ── Disclaimer ────────────────────────────────────────────────────
+        # ── Legend / disclaimer ───────────────────────────────────────────
         note = QLabel(
-            "⚠  Extraction is regex-based (MVP). "
-            "Verify all fields against the source PDF before use in any manuscript."
+            "■ Blue rows: LLM (Ollama) extraction.  "
+            "■ White rows: regex only.  "
+            "Verify all fields against source PDFs before use in any manuscript."
         )
-        note.setStyleSheet("color: #884400; font-size: 11px;")
+        note.setStyleSheet("color: #555; font-size: 11px;")
         note.setWordWrap(True)
         layout.addWidget(note)
 
-    # ── Data ──────────────────────────────────────────────────────────────
+    # ── Data refresh ──────────────────────────────────────────────────────
 
     def refresh(self) -> None:
+        self._refresh_paper_combo()
+        self._check_ollama_status()
         self._all_rows = self._db.get_all_matrix_rows()
         self._apply_filter(self._filter.text())
+
+    def _refresh_paper_combo(self) -> None:
+        current_id = self._paper_combo.currentData()
+        self._paper_combo.clear()
+        self._paper_combo.addItem("All papers", userData=None)
+        for paper in self._db.get_all_papers():
+            self._paper_combo.addItem(paper.filename, userData=paper.id)
+            if paper.id == current_id:
+                self._paper_combo.setCurrentIndex(self._paper_combo.count() - 1)
+
+    def _check_ollama_status(self) -> None:
+        from app.llm.local_model_client import OllamaClient
+        try:
+            available = OllamaClient().is_available()
+        except Exception:
+            available = False
+        if available:
+            self._lbl_ollama.setText("● Ollama: online")
+            self._lbl_ollama.setStyleSheet("color: #006600;")
+        else:
+            self._lbl_ollama.setText("○ Ollama: offline")
+            self._lbl_ollama.setStyleSheet("color: #cc0000;")
 
     def _apply_filter(self, text: str) -> None:
         if text.strip():
@@ -541,6 +672,7 @@ class MatrixTab(QWidget):
         for row in rows:
             r = self._table.rowCount()
             self._table.insertRow(r)
+            is_llm = row.get("is_llm", False)
             for col, (_, key) in enumerate(self._COLUMNS):
                 val = row.get(key, "")
                 if isinstance(val, list):
@@ -549,11 +681,60 @@ class MatrixTab(QWidget):
                     val = "—"
                 cell = QTableWidgetItem(str(val))
                 cell.setData(Qt.UserRole, row.get("extraction_id"))
+                if is_llm:
+                    cell.setBackground(self._LLM_BG)
                 self._table.setItem(r, col, cell)
         self._table.resizeRowsToContents()
         self._lbl_count.setText(f"{len(rows)} row(s)")
 
-    # ── Export ────────────────────────────────────────────────────────────
+    # ── LLM extraction ────────────────────────────────────────────────────
+
+    def _run_llm(self) -> None:
+        from app.llm.local_model_client import OllamaClient
+
+        client = OllamaClient()
+        if not client.is_available():
+            QMessageBox.warning(
+                self, "Ollama Unavailable",
+                "Ollama is not reachable or the configured model is not loaded.\n\n"
+                "Start Ollama and make sure the model is pulled:\n"
+                f"  ollama pull {client.model}",
+            )
+            self._check_ollama_status()
+            return
+
+        paper_id = self._paper_combo.currentData()   # None = all papers
+
+        self._btn_llm.setEnabled(False)
+        self._llm_progress.setRange(0, 0)            # indeterminate until first chunk
+        self._llm_progress.setVisible(True)
+        self._lbl_llm_status.setText("Starting extraction…")
+        self._lbl_llm_status.setVisible(True)
+
+        self._llm_worker = LLMExtractionWorker(paper_id, self._db, client)
+        self._llm_worker.progress.connect(self._on_llm_progress)
+        self._llm_worker.finished.connect(self._on_llm_finished)
+        self._llm_worker.error.connect(
+            lambda msg: QMessageBox.warning(self, "LLM Extraction Error", msg)
+        )
+        self._llm_worker.start()
+
+    def _on_llm_progress(self, current: int, total: int, message: str) -> None:
+        if total > 0:
+            self._llm_progress.setRange(0, total)
+            self._llm_progress.setValue(current)
+        self._lbl_llm_status.setText(f"[{current}/{total}] {message}")
+
+    def _on_llm_finished(self, n_success: int, n_failed: int) -> None:
+        self._btn_llm.setEnabled(True)
+        self._llm_progress.setVisible(False)
+        status = f"Extraction complete — {n_success} chunk(s) succeeded"
+        if n_failed:
+            status += f", {n_failed} failed"
+        self._lbl_llm_status.setText(status)
+        self.refresh()
+
+    # ── CSV export ────────────────────────────────────────────────────────
 
     def _export_csv(self) -> None:
         rows = self._all_rows
@@ -570,11 +751,14 @@ class MatrixTab(QWidget):
         if not path:
             return
 
-        # Flatten list fields before export
+        list_fields = (
+            "compounds", "isotope_systems", "quantitative_values",
+            "meteorites", "evidence_sentences",
+        )
         flat_rows = []
         for row in rows:
             flat = dict(row)
-            for key in ("methods", "compounds", "isotopes", "values", "meteorites"):
+            for key in list_fields:
                 v = flat.get(key, [])
                 flat[key] = "; ".join(str(x) for x in v) if isinstance(v, list) else str(v)
             flat_rows.append(flat)
@@ -593,7 +777,7 @@ class MainWindow(QMainWindow):
     def __init__(self, db: Database) -> None:
         super().__init__()
         self._db = db
-        self.setWindowTitle("Scientific Writing Assistant — MVP")
+        self.setWindowTitle("Scientific Writing Assistant")
         self.setMinimumSize(1050, 680)
 
         self._build_menu()
@@ -629,10 +813,9 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(self._sections_tab, "2 · Detected Sections")
         self._tabs.addTab(self._matrix_tab,   "3 · Literature Matrix")
 
-        # TODO: Tab 4 — LLM Extraction (structured JSON via Ollama)
-        # TODO: Tab 5 — Compare Papers
-        # TODO: Tab 6 — Draft Builder (manuscript paragraphs)
-        # TODO: Tab 7 — Export (Markdown / DOCX)
+        # TODO: Tab 4 — Compare Papers
+        # TODO: Tab 5 — Draft Builder (manuscript paragraphs)
+        # TODO: Tab 6 — Export (Markdown / DOCX)
 
     def _build_status_bar(self) -> None:
         bar = QStatusBar()
@@ -666,11 +849,13 @@ class MainWindow(QMainWindow):
     def _show_about(self) -> None:
         QMessageBox.information(
             self, "About",
-            "<b>Scientific Writing Assistant — MVP</b><br><br>"
+            "<b>Scientific Writing Assistant</b><br><br>"
             "Import PDFs → detect sections → chunk priority sections → "
-            "regex-based extraction → literature matrix → export CSV.<br><br>"
-            "<b>MVP limitations:</b><br>"
-            "• Extraction is regex-only (no LLM yet).<br>"
-            "• No comparison, draft builder, or DOCX export yet.<br><br>"
+            "regex extraction (auto) → optional Ollama LLM extraction → "
+            "literature matrix → export CSV.<br><br>"
+            "<b>LLM extraction</b> requires a running Ollama instance "
+            "(see Literature Matrix tab). Blue rows = LLM-enriched.<br><br>"
+            "<b>Not yet implemented:</b> paper comparison, draft builder, "
+            "Markdown / DOCX export.<br><br>"
             "All extracted data must be verified against source papers.",
         )

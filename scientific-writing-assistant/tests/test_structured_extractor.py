@@ -180,4 +180,4 @@ def test_matrix_rows_populated_after_extraction(db):
     assert len(rows) == 1
     assert rows[0]["paper"] == "test.pdf"
     assert rows[0]["section"] == "Results"
-    assert isinstance(rows[0]["methods"], list)
+    assert isinstance(rows[0]["analytical_method"], str)

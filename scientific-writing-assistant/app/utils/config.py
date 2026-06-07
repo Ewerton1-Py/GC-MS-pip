@@ -1,5 +1,6 @@
 """Configuration loader for the Scientific Writing Assistant."""
 
+import copy
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -9,22 +10,22 @@ import yaml
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "llm": {
-        "provider": "ollama",
-        "model": "llama3.1",
-        "base_url": "http://localhost:11434",
-        "timeout": 120,
-        "mock_mode": False,
+        "ollama_url":      "http://localhost:11434",
+        "model_name":      "llama3.1",
+        "max_chunk_chars": 2000,
+        "temperature":     0.1,
+        "timeout":         120,
+        "mock_mode":       False,
     },
     "chunking": {
         "max_chunk_size": 2000,
-        "overlap": 200,
     },
     "database": {
         "path": "data/database/papers.db",
     },
     "logging": {
         "level": "INFO",
-        "file": "data/outputs/app.log",
+        "file":  "data/outputs/app.log",
     },
     "sections": {
         "priority": ["Results", "Discussion", "Results and Discussion"],
@@ -39,12 +40,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 
 class Config:
-    """Application configuration manager."""
+    """Application configuration manager (singleton via get_config())."""
 
     def __init__(self, config_path: Optional[str] = None) -> None:
-        self._data: Dict[str, Any] = self._deep_copy(DEFAULT_CONFIG)
+        self._data: Dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
         self._config_path = config_path or self._find_config()
         self._load()
+
+    # ── Internal ──────────────────────────────────────────────────────────
 
     def _find_config(self) -> Optional[str]:
         candidates = [
@@ -58,20 +61,18 @@ class Config:
 
     def _load(self) -> None:
         if self._config_path and os.path.exists(self._config_path):
-            with open(self._config_path, "r", encoding="utf-8") as f:
-                file_config = yaml.safe_load(f) or {}
-            self._deep_merge(self._data, file_config)
-
-    def _deep_copy(self, d: dict) -> dict:
-        import copy
-        return copy.deepcopy(d)
+            with open(self._config_path, "r", encoding="utf-8") as fh:
+                file_cfg = yaml.safe_load(fh) or {}
+            self._deep_merge(self._data, file_cfg)
 
     def _deep_merge(self, base: dict, override: dict) -> None:
-        for key, value in override.items():
-            if key in base and isinstance(base[key], dict) and isinstance(value, dict):
-                self._deep_merge(base[key], value)
+        for key, val in override.items():
+            if key in base and isinstance(base[key], dict) and isinstance(val, dict):
+                self._deep_merge(base[key], val)
             else:
-                base[key] = value
+                base[key] = val
+
+    # ── Generic accessor ──────────────────────────────────────────────────
 
     def get(self, *keys: str, default: Any = None) -> Any:
         data = self._data
@@ -84,35 +85,45 @@ class Config:
         return data
 
     def set(self, *keys: str, value: Any) -> None:
-        """Set a config value at runtime (not persisted to disk)."""
+        """Set a runtime value (not written to disk)."""
         data = self._data
         for key in keys[:-1]:
             data = data.setdefault(key, {})
         data[keys[-1]] = value
 
-    @property
-    def llm_model(self) -> str:
-        return self.get("llm", "model", default="llama3.1")
+    # ── LLM properties ────────────────────────────────────────────────────
 
     @property
-    def llm_base_url(self) -> str:
-        return self.get("llm", "base_url", default="http://localhost:11434")
+    def ollama_url(self) -> str:
+        return self.get("llm", "ollama_url", default="http://localhost:11434")
+
+    @property
+    def model_name(self) -> str:
+        return self.get("llm", "model_name", default="llama3.1")
+
+    @property
+    def max_chunk_chars(self) -> int:
+        return int(self.get("llm", "max_chunk_chars", default=2000))
+
+    @property
+    def temperature(self) -> float:
+        return float(self.get("llm", "temperature", default=0.1))
 
     @property
     def llm_timeout(self) -> int:
-        return self.get("llm", "timeout", default=120)
+        return int(self.get("llm", "timeout", default=120))
 
     @property
     def mock_mode(self) -> bool:
         return bool(self.get("llm", "mock_mode", default=False))
 
+    # ── Chunking properties ───────────────────────────────────────────────
+
     @property
     def max_chunk_size(self) -> int:
         return int(self.get("chunking", "max_chunk_size", default=2000))
 
-    @property
-    def chunk_overlap(self) -> int:
-        return int(self.get("chunking", "overlap", default=200))
+    # ── Database / logging properties ─────────────────────────────────────
 
     @property
     def db_path(self) -> str:
@@ -126,6 +137,8 @@ class Config:
     def log_file(self) -> Optional[str]:
         return self.get("logging", "file")
 
+    # ── Section properties ────────────────────────────────────────────────
+
     @property
     def priority_sections(self) -> List[str]:
         return self.get("sections", "priority", default=["Results", "Discussion"])
@@ -135,18 +148,19 @@ class Config:
         return self.get("sections", "detect", default=[])
 
 
-_config_instance: Optional[Config] = None
+# ── Singleton ─────────────────────────────────────────────────────────────────
+
+_instance: Optional[Config] = None
 
 
 def get_config(config_path: Optional[str] = None) -> Config:
-    """Return the singleton Config instance."""
-    global _config_instance
-    if _config_instance is None:
-        _config_instance = Config(config_path)
-    return _config_instance
+    global _instance
+    if _instance is None:
+        _instance = Config(config_path)
+    return _instance
 
 
 def reset_config() -> None:
-    """Reset the singleton (useful for testing)."""
-    global _config_instance
-    _config_instance = None
+    """Reset the singleton — useful in tests."""
+    global _instance
+    _instance = None
